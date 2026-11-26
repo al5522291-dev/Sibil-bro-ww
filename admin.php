@@ -1,1315 +1,879 @@
+
 <?php
+declare(strict_types=1);
 session_start();
 
-/* =========================================
-   MIXECONIK STORE - ADMIN CONTROL PANEL
-========================================= */
+/* CHANGE YOUR ADMIN PASSWORD HERE */
+const ADMIN_PASSWORD = 'ChangeThis123!';
 
-$base = __DIR__;
-$dataDir = $base . '/data';
-$uploadDir = $base . '/uploads';
+const DATA_DIR = __DIR__.'/storage';
+const MOVIE_DIR = DATA_DIR.'/movies';
+const TEMP_DIR = DATA_DIR.'/chunks';
+const MOVIES_FILE = DATA_DIR.'/movies.json';
 
-foreach ([$dataDir, $uploadDir] as $dir) {
+const MAX_FILE_BYTES = 5 * 1024 * 1024 * 1024;
+const CHUNK_SIZE = 5 * 1024 * 1024;
+
+foreach ([DATA_DIR, MOVIE_DIR, TEMP_DIR] as $dir) {
     if (!is_dir($dir)) {
         mkdir($dir, 0755, true);
     }
 }
 
-$productsFile = $dataDir . '/products.json';
-$ordersFile = $dataDir . '/orders.json';
-
-foreach ([$productsFile, $ordersFile] as $file) {
-    if (!file_exists($file)) {
-        file_put_contents($file, '[]', LOCK_EX);
-    }
+if (!file_exists(MOVIES_FILE)) {
+    file_put_contents(MOVIES_FILE, '[]', LOCK_EX);
 }
 
-/* =========================================
-   HELPER FUNCTIONS
-========================================= */
-
-function h($value) {
+function h($value): string {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
 }
 
-function readJSON($file) {
-    $data = json_decode(file_get_contents($file), true);
+function movies_read(): array {
+    $data = json_decode((string)file_get_contents(MOVIES_FILE), true);
     return is_array($data) ? $data : [];
 }
 
-function saveJSON($file, $data) {
-    $fp = fopen($file, 'c+');
-
-    if (!$fp) return false;
-
-    if (!flock($fp, LOCK_EX)) {
-        fclose($fp);
-        return false;
-    }
-
-    $json = json_encode(
-        $data,
-        JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
-    );
-
-    if ($json === false) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return false;
-    }
-
-    ftruncate($fp, 0);
-    rewind($fp);
-
-    $ok = fwrite($fp, $json);
-
-    fflush($fp);
-    flock($fp, LOCK_UN);
-    fclose($fp);
-
-    return $ok !== false;
+function movies_write(array $movies): bool {
+    return file_put_contents(
+        MOVIES_FILE,
+        json_encode(
+            array_values($movies),
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+        ),
+        LOCK_EX
+    ) !== false;
 }
 
-function removePhoto($photo, $uploadDir) {
-    if (
-        !is_string($photo) ||
-        strpos($photo, 'uploads/') !== 0
-    ) {
-        return;
-    }
-
-    $path = __DIR__ . '/' . $photo;
-    $real = realpath($path);
-    $uploadReal = realpath($uploadDir);
-
-    if (
-        $real &&
-        $uploadReal &&
-        strpos($real, $uploadReal . DIRECTORY_SEPARATOR) === 0 &&
-        is_file($real)
-    ) {
-        unlink($real);
-    }
+function json_out(array $data, int $code = 200): never {
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data);
+    exit;
 }
 
-/* =========================================
-   CSRF TOKEN
-========================================= */
-
-if (empty($_SESSION['admin_csrf'])) {
-    $_SESSION['admin_csrf'] = bin2hex(random_bytes(32));
+function logged_in(): bool {
+    return !empty($_SESSION['sf_admin']);
 }
 
-/* =========================================
-   ADMIN LOGIN DETAILS
-========================================= */
+/* LOGOUT */
+if (isset($_GET['logout'])) {
+    $_SESSION = [];
+    session_destroy();
+    header('Location: admin.php');
+    exit;
+}
 
-$adminUsername = 'admin';
-$adminPassword = '123';
+/* AJAX ACTIONS */
+if ($_SERVER['REQUEST_METHOD'] === 'POST'
+    && isset($_POST['action'])) {
 
+    if (!logged_in()) {
+        json_out(['ok'=>false,'error'=>'Please login again.'],401);
+    }
+
+    if (!hash_equals(
+        (string)($_SESSION['sf_csrf'] ?? ''),
+        (string)($_POST['csrf'] ?? '')
+    )) {
+        json_out(['ok'=>false,'error'=>'Security token expired.'],403);
+    }
+
+    $action = (string)$_POST['action'];
+
+    /* SAVE UPLOAD CHUNK */
+    if ($action === 'chunk') {
+
+        $uploadId = preg_replace(
+            '/[^a-zA-Z0-9_-]/',
+            '',
+            (string)($_POST['upload_id'] ?? '')
+        );
+
+        $index = filter_var(
+            $_POST['chunk_index'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        $total = filter_var(
+            $_POST['total_chunks'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        if (
+            !$uploadId ||
+            $index === false ||
+            $total === false ||
+            $index < 0 ||
+            $total < 1 ||
+            $index >= $total ||
+            empty($_FILES['chunk']['tmp_name'])
+        ) {
+            json_out(['ok'=>false,'error'=>'Invalid upload chunk.'],400);
+        }
+
+        if ($_FILES['chunk']['error'] !== UPLOAD_ERR_OK) {
+            json_out(['ok'=>false,'error'=>'Chunk upload failed. Check PHP upload settings.'],400);
+        }
+
+        $dir = TEMP_DIR.'/'.$uploadId;
+
+        if (!is_dir($dir)) {
+            mkdir($dir,0755,true);
+        }
+
+        $destination = $dir.'/'.$index.'.part';
+
+        if (!move_uploaded_file(
+            $_FILES['chunk']['tmp_name'],
+            $destination
+        )) {
+            json_out(['ok'=>false,'error'=>'Could not save upload chunk.'],500);
+        }
+
+        json_out(['ok'=>true]);
+    }
+
+    /* JOIN CHUNKS AND SAVE MOVIE */
+    if ($action === 'finish') {
+
+        $uploadId = preg_replace(
+            '/[^a-zA-Z0-9_-]/',
+            '',
+            (string)($_POST['upload_id'] ?? '')
+        );
+
+        $title = trim((string)($_POST['title'] ?? ''));
+        $quality = trim((string)($_POST['quality'] ?? ''));
+
+        $total = filter_var(
+            $_POST['total_chunks'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        $fileSize = filter_var(
+            $_POST['file_size'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        $original = (string)($_POST['file_name'] ?? 'movie.mp4');
+
+        $ext = strtolower(pathinfo($original, PATHINFO_EXTENSION));
+
+        $allowed = ['mp4','webm','ogv','mov','m4v'];
+
+        if (
+            !$uploadId ||
+            $title === '' ||
+            !preg_match('/^[a-zA-Z0-9 _.-]{1,20}$/',$quality) ||
+            $total === false ||
+            $total < 1 ||
+            $total > 1100 ||
+            $fileSize === false ||
+            $fileSize < 1 ||
+            $fileSize > MAX_FILE_BYTES ||
+            !in_array($ext,$allowed,true)
+        ) {
+            json_out(['ok'=>false,'error'=>'Invalid movie details or file size.'],400);
+        }
+
+        $dir = TEMP_DIR.'/'.$uploadId;
+
+        $target = MOVIE_DIR.'/'.$uploadId.'.'.$ext;
+
+        $out = @fopen($target,'wb');
+
+        if (!$out) {
+            json_out(['ok'=>false,'error'=>'Cannot write to storage/movies.'],500);
+        }
+
+        $written = 0;
+
+        for ($i=0; $i<$total; $i++) {
+
+            $part = $dir.'/'.$i.'.part';
+
+            if (!is_file($part)) {
+                fclose($out);
+                @unlink($target);
+                json_out(['ok'=>false,'error'=>'An upload part is missing. Please retry.'],400);
+            }
+
+            $in = fopen($part,'rb');
+
+            while (!feof($in)) {
+
+                $buffer = fread($in,1024*1024);
+
+                if ($buffer === false) break;
+
+                $written += strlen($buffer);
+
+                if (fwrite($out,$buffer) === false) {
+                    fclose($in);
+                    fclose($out);
+                    @unlink($target);
+                    json_out(['ok'=>false,'error'=>'Disk write failed.'],500);
+                }
+            }
+
+            fclose($in);
+        }
+
+        fclose($out);
+
+        if ($written !== $fileSize) {
+            @unlink($target);
+            json_out(['ok'=>false,'error'=>'File size verification failed.'],400);
+        }
+
+        $movies = movies_read();
+
+        $source = 'storage/movies/'.$uploadId.'.'.$ext;
+
+        $found = false;
+
+        foreach ($movies as &$movie) {
+
+            if (
+                strtolower(trim((string)($movie['title'] ?? ''))) ===
+                strtolower($title)
+            ) {
+
+                $oldSource = $movie['sources'][$quality] ?? null;
+
+                $movie['sources'][$quality] = $source;
+
+                $found = true;
+
+                if ($oldSource && $oldSource !== $source) {
+                    $oldPath = realpath(__DIR__.'/'.$oldSource);
+                    $root = realpath(MOVIE_DIR);
+
+                    if ($oldPath && $root &&
+                        str_starts_with($oldPath,$root.DIRECTORY_SEPARATOR)) {
+                        @unlink($oldPath);
+                    }
+                }
+
+                break;
+            }
+        }
+
+        unset($movie);
+
+        if (!$found) {
+            $movies[] = [
+                'id' => 'm'.bin2hex(random_bytes(8)),
+                'title' => $title,
+                'sources' => [$quality=>$source],
+                'created' => date('c')
+            ];
+        }
+
+        if (!movies_write($movies)) {
+            @unlink($target);
+            json_out(['ok'=>false,'error'=>'Could not update movie list.'],500);
+        }
+
+        foreach (glob($dir.'/*') ?: [] as $part) {
+            @unlink($part);
+        }
+
+        @rmdir($dir);
+
+        json_out([
+            'ok'=>true,
+            'message'=>'Movie uploaded successfully.'
+        ]);
+    }
+
+    /* DELETE MOVIE */
+    if ($action === 'delete') {
+
+        $id = (string)($_POST['movie_id'] ?? '');
+
+        $movies = movies_read();
+
+        $updated = [];
+        $deleted = null;
+
+        foreach ($movies as $movie) {
+
+            if (($movie['id'] ?? '') === $id) {
+                $deleted = $movie;
+            } else {
+                $updated[] = $movie;
+            }
+        }
+
+        if (!$deleted) {
+            json_out(['ok'=>false,'error'=>'Movie not found.'],404);
+        }
+
+        $root = realpath(MOVIE_DIR);
+
+        foreach (($deleted['sources'] ?? []) as $source) {
+
+            $path = realpath(__DIR__.'/'.$source);
+
+            if (
+                $path &&
+                $root &&
+                str_starts_with($path,$root.DIRECTORY_SEPARATOR)
+            ) {
+                @unlink($path);
+            }
+        }
+
+        if (!movies_write($updated)) {
+            json_out(['ok'=>false,'error'=>'Could not update movie list.'],500);
+        }
+
+        json_out(['ok'=>true]);
+    }
+
+    json_out(['ok'=>false,'error'=>'Unknown action.'],400);
+}
+
+/* ADMIN LOGIN */
 $error = '';
-$message = '';
 
-$statuses = [
-    'Shipping',
-    'Out for Delivery',
-    'Delivered',
-    'Cancelled'
-];
+if (
+    $_SERVER['REQUEST_METHOD'] === 'POST' &&
+    isset($_POST['login_password'])
+) {
 
-/* =========================================
-   ADMIN LOGIN
-========================================= */
-
-if (isset($_POST['login'])) {
-
-    $csrf = (string)($_POST['csrf'] ?? '');
-
-    if (!hash_equals($_SESSION['admin_csrf'], $csrf)) {
-        $error = 'Invalid request. Please refresh the page.';
-
-    } elseif (
-        hash_equals($adminUsername, (string)($_POST['username'] ?? '')) &&
-        hash_equals($adminPassword, (string)($_POST['password'] ?? ''))
-    ) {
+    if (hash_equals(
+        ADMIN_PASSWORD,
+        (string)$_POST['login_password']
+    )) {
 
         session_regenerate_id(true);
 
-        $_SESSION['store_admin_logged_in'] = true;
-        $_SESSION['admin_csrf'] = bin2hex(random_bytes(32));
+        $_SESSION['sf_admin'] = true;
+        $_SESSION['sf_csrf'] = bin2hex(random_bytes(32));
 
         header('Location: admin.php');
         exit;
 
     } else {
-        $error = 'Incorrect username or password.';
+        $error = 'Incorrect password.';
     }
 }
 
-/* =========================================
-   ADMIN LOGOUT
-========================================= */
-
-if (isset($_GET['logout'])) {
-
-    unset($_SESSION['store_admin_logged_in']);
-
-    session_regenerate_id(true);
-
-    header('Location: admin.php');
-    exit;
-}
-
-$loggedIn = !empty($_SESSION['store_admin_logged_in']);
-
-/* =========================================
-   ADMIN ACTIONS
-========================================= */
-
-if (
-    $loggedIn &&
-    $_SERVER['REQUEST_METHOD'] === 'POST' &&
-    !isset($_POST['login'])
-) {
-
-    $csrf = (string)($_POST['csrf'] ?? '');
-
-    if (!hash_equals($_SESSION['admin_csrf'], $csrf)) {
-
-        $error = 'Invalid request. Please refresh the page.';
-
-    } else {
-
-        $action = $_POST['action'] ?? '';
-
-        /* =================================
-           UPDATE ORDER STATUS
-        ================================= */
-
-        if ($action === 'update_status') {
-
-            $orders = readJSON($ordersFile);
-
-            $orderId = (string)($_POST['order_id'] ?? '');
-            $status = (string)($_POST['delivery_status'] ?? '');
-
-            $found = false;
-
-            if (!in_array($status, $statuses, true)) {
-
-                $error = 'Invalid delivery status.';
-
-            } else {
-
-                foreach ($orders as &$order) {
-
-                    if ((string)($order['id'] ?? '') === $orderId) {
-
-                        $found = true;
-
-                        $order['delivery_status'] = $status;
-                        $order['status_updated_at'] = date('Y-m-d H:i:s');
-
-                        break;
-                    }
-                }
-
-                unset($order);
-
-                if (!$found) {
-
-                    $error = 'Order not found.';
-
-                } elseif (saveJSON($ordersFile, $orders)) {
-
-                    $message = 'Order delivery status updated successfully.';
-
-                } else {
-
-                    $error = 'Could not save the order status.';
-                }
-            }
-        }
-
-        /* =================================
-           DELETE ORDER
-        ================================= */
-
-        elseif ($action === 'delete_order') {
-
-            $orders = readJSON($ordersFile);
-            $orderId = (string)($_POST['order_id'] ?? '');
-
-            $found = false;
-
-            foreach ($orders as $i => $order) {
-
-                if ((string)($order['id'] ?? '') === $orderId) {
-
-                    array_splice($orders, $i, 1);
-                    $found = true;
-
-                    break;
-                }
-            }
-
-            if (!$found) {
-
-                $error = 'Order not found.';
-
-            } elseif (saveJSON($ordersFile, $orders)) {
-
-                $message = 'Order deleted successfully.';
-
-            } else {
-
-                $error = 'Could not delete the order.';
-            }
-        }
-
-        /* =================================
-           ADD / EDIT PRODUCT
-        ================================= */
-
-        elseif ($action === 'save_product') {
-
-            $products = readJSON($productsFile);
-
-            $id = trim((string)($_POST['id'] ?? ''));
-            $name = trim((string)($_POST['name'] ?? ''));
-
-            $price = filter_var(
-                $_POST['price'] ?? null,
-                FILTER_VALIDATE_FLOAT
-            );
-
-            $description = trim(
-                (string)($_POST['description'] ?? '')
-            );
-
-            if (
-                $name === '' ||
-                strlen($name) > 450 ||
-                $price === false ||
-                $price < 0 ||
-                $price > 100000000
-            ) {
-
-                $error = 'Enter a valid product name and price.';
-
-            } else {
-
-                $index = null;
-
-                if ($id !== '') {
-
-                    foreach ($products as $i => $p) {
-
-                        if ((string)($p['id'] ?? '') === $id) {
-                            $index = $i;
-                            break;
-                        }
-                    }
-
-                    if ($index === null) {
-                        $error = 'Product not found.';
-                    }
-                }
-
-                $photos = $index !== null
-                    ? ($products[$index]['photos'] ?? [])
-                    : [];
-
-                if (!is_array($photos)) {
-                    $photos = [];
-                }
-
-                /* REMOVE OLD PHOTOS */
-
-                $remove = $_POST['remove_photos'] ?? [];
-
-                if (is_array($remove)) {
-
-                    foreach ($remove as $photoToRemove) {
-
-                        foreach ($photos as $key => $photo) {
-
-                            if ($photo === $photoToRemove) {
-
-                                removePhoto($photo, $uploadDir);
-                                unset($photos[$key]);
-                            }
-                        }
-                    }
-
-                    $photos = array_values($photos);
-                }
-
-                /* NEW PHOTO UPLOAD */
-
-                $files = $_FILES['photos'] ?? null;
-                $newCount = 0;
-
-                if (
-                    $files &&
-                    isset($files['name']) &&
-                    is_array($files['name'])
-                ) {
-
-                    foreach ($files['name'] as $filename) {
-
-                        if ($filename !== '') {
-                            $newCount++;
-                        }
-                    }
-                }
-
-                if (
-                    $error === '' &&
-                    count($photos) + $newCount > 10
-                ) {
-
-                    $error = 'Maximum 10 photos per product.';
-                }
-
-                if ($error === '' && $files && $newCount > 0) {
-
-                    $allowed = [
-                        'image/jpeg' => 'jpg',
-                        'image/png' => 'png',
-                        'image/webp' => 'webp'
-                    ];
-
-                    $finfo = new finfo(FILEINFO_MIME_TYPE);
-
-                    foreach ($files['name'] as $i => $originalName) {
-
-                        if ($originalName === '') {
-                            continue;
-                        }
-
-                        if (
-                            ($files['error'][$i] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK ||
-                            ($files['size'][$i] ?? 0) > 5 * 1024 * 1024
-                        ) {
-
-                            $error = 'Each photo must be under 5 MB.';
-                            break;
-                        }
-
-                        $tmp = $files['tmp_name'][$i] ?? '';
-
-                        if (!is_uploaded_file($tmp)) {
-
-                            $error = 'Invalid photo upload.';
-                            break;
-                        }
-
-                        $mime = $finfo->file($tmp);
-
-                        if (!isset($allowed[$mime])) {
-
-                            $error = 'Only JPG, PNG and WebP photos are allowed.';
-                            break;
-                        }
-
-                        $filename = bin2hex(random_bytes(16))
-                            . '.' . $allowed[$mime];
-
-                        if (!move_uploaded_file(
-                            $tmp,
-                            $uploadDir . '/' . $filename
-                        )) {
-
-                            $error = 'Could not upload photo.';
-                            break;
-                        }
-
-                        $photos[] = 'uploads/' . $filename;
-                    }
-                }
-
-                /* SAVE PRODUCT */
-
-                if ($error === '') {
-
-                    $product = [
-
-                        'id' => $index !== null
-                            ? $products[$index]['id']
-                            : bin2hex(random_bytes(12)),
-
-                        'name' => $name,
-                        'price' => (float)$price,
-                        'description' => $description,
-                        'photos' => array_values($photos),
-                        'updated_at' => date('Y-m-d H:i:s')
-                    ];
-
-                    if ($index !== null) {
-
-                        $products[$index] = $product;
-
-                    } else {
-
-                        $products[] = $product;
-                    }
-
-                    if (saveJSON($productsFile, $products)) {
-
-                        header('Location: admin.php?section=products&saved=1');
-                        exit;
-
-                    } else {
-
-                        $error = 'Could not save product data.';
-                    }
-                }
-            }
-        }
-
-        /* =================================
-           DELETE PRODUCT
-        ================================= */
-
-        elseif ($action === 'delete_product') {
-
-            $products = readJSON($productsFile);
-            $id = (string)($_POST['id'] ?? '');
-
-            $found = false;
-
-            foreach ($products as $i => $p) {
-
-                if ((string)($p['id'] ?? '') === $id) {
-
-                    foreach (($p['photos'] ?? []) as $photo) {
-                        removePhoto($photo, $uploadDir);
-                    }
-
-                    array_splice($products, $i, 1);
-
-                    $found = true;
-                    break;
-                }
-            }
-
-            if (!$found) {
-
-                $error = 'Product not found.';
-
-            } elseif (saveJSON($productsFile, $products)) {
-
-                $message = 'Product deleted successfully.';
-
-            } else {
-
-                $error = 'Could not save product data.';
-            }
-        }
-    }
-}
-
-/* =========================================
-   SUCCESS MESSAGE
-========================================= */
-
-if (isset($_GET['saved'])) {
-    $message = 'Product saved successfully.';
-}
-
-/* =========================================
-   LOAD DATA
-========================================= */
-
-$products = readJSON($productsFile);
-$orders = array_reverse(readJSON($ordersFile));
-
-/* =========================================
-   EDIT PRODUCT
-========================================= */
-
-$editing = null;
-
-if ($loggedIn && isset($_GET['edit'])) {
-
-    foreach ($products as $p) {
-
-        if ((string)($p['id'] ?? '') === (string)$_GET['edit']) {
-
-            $editing = $p;
-            break;
-        }
-    }
-}
-
-$section = $_GET['section'] ?? '';
-
+/* LOGIN PAGE */
+if (!logged_in()):
 ?>
 
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-
-<title>Mixeconik Store Admin</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SIBIL FACTORY Admin Login</title>
 
 <style>
-
-* {
-    box-sizing: border-box;
+*{box-sizing:border-box}
+body{
+    margin:0;
+    background:#080808;
+    color:white;
+    font-family:Arial;
+    min-height:100vh;
+    display:grid;
+    place-items:center;
 }
-
-body {
-    margin: 0;
-    background: #080808;
-    color: #ffffff;
-    font-family: Arial, sans-serif;
+.login{
+    width:min(92%,390px);
+    background:#151515;
+    border:1px solid #333;
+    border-radius:14px;
+    padding:30px;
 }
-
-header {
-    text-align: center;
-    padding: 22px;
-    border-bottom: 1px solid #333;
+h1{font-size:24px;margin:0 0 10px}
+b{color:#ed1028}
+p{color:#aaa;font-size:13px}
+input,button{
+    width:100%;
+    padding:14px;
+    border-radius:8px;
+    font-size:15px;
+    margin-top:13px;
 }
-
-header h1 {
-    color: #168bff;
-    margin: 0;
-    font-size: 27px;
+input{
+    background:#080808;
+    border:1px solid #444;
+    color:white;
 }
-
-header p {
-    color: #aaa;
-    letter-spacing: 2px;
+button{
+    border:0;
+    background:#ed1028;
+    color:white;
+    font-weight:bold;
+    cursor:pointer;
 }
-
-.container {
-    max-width: 1100px;
-    margin: auto;
-    padding: 18px;
-}
-
-.box {
-    background: #151515;
-    border: 1px solid #333;
-    border-radius: 10px;
-    padding: 17px;
-    margin-bottom: 18px;
-}
-
-input,
-textarea,
-select {
-    width: 100%;
-    padding: 12px;
-    margin: 8px 0 14px;
-    background: #222;
-    color: white;
-    border: 1px solid #444;
-    border-radius: 6px;
-}
-
-input[type=checkbox] {
-    width: auto;
-}
-
-input[type=file] {
-    padding: 10px;
-}
-
-label {
-    color: #ddd;
-}
-
-.btn {
-    display: inline-block;
-    background: #168bff;
-    color: #ffffff;
-    border: 0;
-    padding: 11px 15px;
-    border-radius: 6px;
-    font-weight: bold;
-    cursor: pointer;
-    text-decoration: none;
-    text-align: center;
-}
-
-.btn:hover {
-    background: #006ed6;
-}
-
-.secondary {
-    background: #303030;
-    color: white;
-}
-
-.secondary:hover {
-    background: #444;
-}
-
-.danger {
-    background: #c62828;
-    color: white;
-}
-
-.danger:hover {
-    background: #e53935;
-}
-
-.switch {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    padding: 18px;
-    background: #191919;
-    color: white;
-    border: 1px solid #444;
-    border-radius: 9px;
-    font-size: 18px;
-    font-weight: bold;
-    text-align: left;
-    cursor: pointer;
-}
-
-.arrow {
-    color: #168bff;
-    font-size: 22px;
-}
-
-.section-content {
-    display: none;
-    margin-top: 12px;
-}
-
-.section-content.open {
-    display: block;
-}
-
-.notice {
-    background: #202b38;
-    border-left: 4px solid #168bff;
-    padding: 12px;
-    margin-bottom: 15px;
-    border-radius: 5px;
-}
-
-.order {
-    background: #101010;
-    border: 1px solid #393939;
-    border-radius: 9px;
-    padding: 15px;
-    margin: 14px 0;
-}
-
-.order h3 {
-    color: #168bff;
-    overflow-wrap: anywhere;
-}
-
-.detail {
-    line-height: 1.8;
-    overflow-wrap: anywhere;
-}
-
-.grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-}
-
-.card {
-    background: #101010;
-    border: 1px solid #333;
-    padding: 12px;
-    border-radius: 8px;
-    min-width: 0;
-}
-
-.card img {
-    width: 100%;
-    height: 140px;
-    object-fit: cover;
-    border-radius: 5px;
-}
-
-.gallery {
-    display: flex;
-    gap: 8px;
-    overflow: auto;
-}
-
-.gallery img {
-    width: 65px;
-    height: 65px;
-    object-fit: cover;
-}
-
-.price {
-    color: #168bff;
-    font-weight: bold;
-}
-
-.order-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 12px;
-}
-
-@media(min-width:750px) {
-
-    .grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
-}
-
+.error{color:#ff7777}
 </style>
+</head>
 
+<body>
+
+<form class="login" method="post">
+
+    <h1>SIBIL <b>FACTORY</b></h1>
+
+    <p>Administrator Login</p>
+
+    <?php if ($error): ?>
+        <p class="error"><?=h($error)?></p>
+    <?php endif; ?>
+
+    <input
+        type="password"
+        name="login_password"
+        placeholder="Admin Password"
+        required
+    >
+
+    <button type="submit">LOGIN</button>
+
+</form>
+
+</body>
+</html>
+
+<?php
+exit;
+endif;
+
+/* ADMIN DASHBOARD */
+$_SESSION['sf_csrf'] = $_SESSION['sf_csrf'] ?? bin2hex(random_bytes(32));
+
+$csrf = $_SESSION['sf_csrf'];
+$movies = movies_read();
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+
+<title>SIBIL FACTORY Admin Panel</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+    margin:0;
+    background:#090909;
+    color:white;
+    font-family:Arial,sans-serif;
+}
+header{
+    padding:18px 5%;
+    background:#121212;
+    border-bottom:1px solid #292929;
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+}
+h1{font-size:21px;margin:0}
+b,.red{color:#ed1028}
+a{
+    color:white;
+    text-decoration:none;
+    background:#292929;
+    padding:10px 14px;
+    border-radius:7px;
+    font-size:13px;
+}
+.wrap{
+    max-width:1050px;
+    margin:28px auto;
+    padding:0 4%;
+}
+.panel{
+    background:#151515;
+    border:1px solid #303030;
+    border-radius:12px;
+    padding:22px;
+    margin-bottom:22px;
+}
+h2{
+    font-size:19px;
+    margin:0 0 20px;
+}
+.field{margin-bottom:15px}
+label{
+    display:block;
+    color:#bbb;
+    font-size:13px;
+    margin-bottom:8px;
+}
+input{
+    width:100%;
+    padding:13px;
+    background:#090909;
+    border:1px solid #414141;
+    border-radius:7px;
+    color:white;
+    font-size:14px;
+}
+button{
+    border:0;
+    background:#ed1028;
+    color:white;
+    padding:12px 18px;
+    border-radius:7px;
+    font-weight:bold;
+    cursor:pointer;
+}
+button:disabled{
+    opacity:.5;
+    cursor:wait;
+}
+.hint{
+    color:#888;
+    font-size:12px;
+    line-height:1.6;
+}
+.progress{
+    height:10px;
+    background:#333;
+    border-radius:20px;
+    overflow:hidden;
+    margin:15px 0;
+}
+.bar{
+    height:100%;
+    width:0%;
+    background:#ed1028;
+    transition:width .15s;
+}
+.status{
+    font-size:13px;
+    color:#ccc;
+}
+.grid{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:12px;
+}
+.movie{
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    gap:15px;
+    border-top:1px solid #303030;
+    padding:15px 0;
+}
+.movie small{
+    display:block;
+    color:#888;
+    margin-top:5px;
+}
+.delete{
+    background:#333;
+    color:#ff7777;
+}
+@media(max-width:600px){
+    .grid{grid-template-columns:1fr}
+    .panel{padding:16px}
+    .wrap{margin:18px auto}
+}
+</style>
 </head>
 
 <body>
 
 <header>
 
-    <h1>Mixeconik Store</h1>
+    <h1>SIBIL <b>FACTORY</b> <span class="red">/ ADMIN</span></h1>
 
-    <p>ADMIN CONTROL PANEL</p>
+    <a href="?logout=1">LOGOUT</a>
 
 </header>
 
-<main class="container">
+<div class="wrap">
 
-<?php if ($error): ?>
+    <!-- UPLOAD SECTION -->
 
-    <div class="notice">
-        <?= h($error) ?>
-    </div>
+    <section class="panel">
 
-<?php endif; ?>
+        <h2>Upload Movie / Add Quality</h2>
 
-<?php if ($message): ?>
+        <div class="field">
+            <label>Movie Title</label>
+            <input
+                type="text"
+                id="title"
+                placeholder="Enter movie title"
+            >
+        </div>
 
-    <div class="notice">
-        <?= h($message) ?>
-    </div>
+        <div class="grid">
 
-<?php endif; ?>
+            <div class="field">
+                <label>Video Quality</label>
+                <input
+                    type="text"
+                    id="quality"
+                    value="720p"
+                    placeholder="480p / 720p / 1080p"
+                >
+            </div>
 
-<?php if (!$loggedIn): ?>
-
-<!-- =====================================
-     ADMIN LOGIN
-===================================== -->
-
-<section class="box">
-
-    <h2>Admin Login</h2>
-
-    <form method="post">
-
-        <input
-            type="hidden"
-            name="csrf"
-            value="<?= h($_SESSION['admin_csrf']) ?>"
-        >
-
-        <label>Username</label>
-
-        <input
-            name="username"
-            required
-            autocomplete="username"
-        >
-
-        <label>Password</label>
-
-        <input
-            type="password"
-            name="password"
-            required
-            autocomplete="current-password"
-        >
-
-        <button class="btn" name="login" value="1">
-            Login
-        </button>
-
-    </form>
-
-</section>
-
-<?php else: ?>
-
-<!-- =====================================
-     ADMIN MENU
-===================================== -->
-
-<div class="box">
-
-    <a class="btn secondary" href="index.php" target="_blank">
-        View Store
-    </a>
-
-    <a class="btn secondary" href="admin.php?logout=1">
-        Logout
-    </a>
-
-</div>
-
-<!-- =====================================
-     ORDER DETAILS
-===================================== -->
-
-<button
-    class="switch"
-    type="button"
-    onclick="toggleSection('ordersSection','ordersArrow')"
->
-
-    <span>Order Details (<?= count($orders) ?>)</span>
-
-    <span class="arrow" id="ordersArrow">+</span>
-
-</button>
-
-<section
-    class="section-content <?= $section === 'orders' ? 'open' : '' ?>"
-    id="ordersSection"
->
-
-<?php if (!$orders): ?>
-
-    <div class="box">
-        No orders received yet.
-    </div>
-
-<?php endif; ?>
-
-<?php foreach ($orders as $order): ?>
-
-    <?php
-
-    $c = $order['customer'] ?? [];
-
-    $fullAddress = trim(
-        ($c['house'] ?? '') . ', ' .
-        ($c['landmark'] ?? '') . ', ' .
-        ($c['city'] ?? '') . ', ' .
-        ($c['state'] ?? '') . ' - ' .
-        ($c['pincode'] ?? '')
-    );
-
-    ?>
-
-    <article class="order">
-
-        <h3>
-            Order #<?= h($order['id'] ?? '') ?>
-        </h3>
-
-        <div class="detail">
-
-            <strong>Customer Name:</strong>
-            <?= h($c['name'] ?? '') ?><br>
-
-            <strong>Phone Number:</strong>
-            <?= h($c['phone'] ?? '') ?><br>
-
-            <strong>Full Address:</strong><br>
-
-            <?= h($fullAddress ?: ($c['address'] ?? '')) ?><br>
-
-            <strong>Product:</strong>
-            <?= h($order['product_name'] ?? '') ?><br>
-
-            <strong>Unit Price:</strong>
-            ₹<?= number_format((float)($order['price'] ?? 0), 2) ?><br>
-
-            <strong>Quantity:</strong>
-            <?= h($order['quantity'] ?? 1) ?><br>
-
-            <strong>Total:</strong>
-            ₹<?= number_format((float)($order['total'] ?? 0), 2) ?><br>
-
-            <strong>Payment:</strong>
-            Cash on Delivery<br>
-
-            <strong>Order Date:</strong>
-            <?= h($order['created_at'] ?? '') ?><br>
-
-            <strong>Delivery Status:</strong>
-
-            <span class="price">
-                <?= h($order['delivery_status'] ?? 'Order Placed') ?>
-            </span>
+            <div class="field">
+                <label>Select Movie File</label>
+                <input
+                    type="file"
+                    id="file"
+                    accept=".mp4,.webm,.ogv,.mov,.m4v,video/*"
+                >
+            </div>
 
         </div>
 
-        <!-- UPDATE DELIVERY STATUS -->
+        <p class="hint">
+            Supported formats: MP4, WebM, OGV, MOV, M4V.
+            Maximum application file size: 5 GB.
+            You can select a movie downloaded from Telegram
+            using your phone or computer.
+            To add another quality, use the same movie title
+            and a different quality label.
+        </p>
 
-        <form method="post" style="margin-top:15px">
+        <br>
 
-            <input
-                type="hidden"
-                name="csrf"
-                value="<?= h($_SESSION['admin_csrf']) ?>"
-            >
+        <button id="uploadBtn" onclick="uploadMovie()">
+            UPLOAD MOVIE
+        </button>
 
-            <input
-                type="hidden"
-                name="action"
-                value="update_status"
-            >
+        <div class="progress">
+            <div class="bar" id="bar"></div>
+        </div>
 
-            <input
-                type="hidden"
-                name="order_id"
-                value="<?= h($order['id'] ?? '') ?>"
-            >
+        <div class="status" id="status">
+            Waiting for upload...
+        </div>
 
-            <label>Update Delivery Status</label>
+    </section>
 
-            <select name="delivery_status" required>
+    <!-- MOVIE LIST -->
 
-                <?php foreach ($statuses as $status): ?>
+    <section class="panel">
 
-                    <option
-                        value="<?= h($status) ?>"
-                        <?= (($order['delivery_status'] ?? '') === $status) ? 'selected' : '' ?>
-                    >
-                        <?= h($status) ?>
-                    </option>
+        <h2>Movie Library (<?=count($movies)?>)</h2>
 
-                <?php endforeach; ?>
+        <?php if (!$movies): ?>
 
-            </select>
+            <p class="hint">No movies uploaded yet.</p>
 
-            <button class="btn" type="submit">
-                Update Order
-            </button>
+        <?php endif; ?>
 
-        </form>
+        <?php foreach ($movies as $movie): ?>
 
-        <!-- DELETE ORDER -->
+            <div class="movie">
 
-        <form
-            method="post"
-            style="margin-top:12px"
-            onsubmit="return confirm('Are you sure you want to permanently delete this order?')"
-        >
+                <div>
 
-            <input
-                type="hidden"
-                name="csrf"
-                value="<?= h($_SESSION['admin_csrf']) ?>"
-            >
+                    <strong><?=h($movie['title'] ?? 'Untitled')?></strong>
 
-            <input
-                type="hidden"
-                name="action"
-                value="delete_order"
-            >
+                    <small>
+                        <?=h(implode(', ',array_keys($movie['sources'] ?? [])))?>
+                    </small>
 
-            <input
-                type="hidden"
-                name="order_id"
-                value="<?= h($order['id'] ?? '') ?>"
-            >
+                </div>
 
-            <button class="btn danger" type="submit">
-                Delete Order
-            </button>
-
-        </form>
-
-    </article>
-
-<?php endforeach; ?>
-
-</section>
-
-<!-- =====================================
-     PRODUCT MANAGEMENT
-===================================== -->
-
-<button
-    class="switch"
-    type="button"
-    onclick="toggleSection('productsSection','productsArrow')"
-    style="margin-top:15px"
->
-
-    <span>Add Product / Manage Products</span>
-
-    <span class="arrow" id="productsArrow">+</span>
-
-</button>
-
-<section
-    class="section-content <?= ($section === 'products' || $editing) ? 'open' : '' ?>"
-    id="productsSection"
->
-
-<!-- ADD / EDIT PRODUCT FORM -->
-
-<div class="box">
-
-    <h2>
-        <?= $editing ? 'Edit Product' : 'Add New Product' ?>
-    </h2>
-
-    <form method="post" enctype="multipart/form-data">
-
-        <input
-            type="hidden"
-            name="csrf"
-            value="<?= h($_SESSION['admin_csrf']) ?>"
-        >
-
-        <input
-            type="hidden"
-            name="action"
-            value="save_product"
-        >
-
-        <input
-            type="hidden"
-            name="id"
-            value="<?= h($editing['id'] ?? '') ?>"
-        >
-
-        <label>Product Name</label>
-
-        <input
-            name="name"
-            maxlength="150"
-            required
-            value="<?= h($editing['name'] ?? '') ?>"
-        >
-
-        <label>Product Price (₹)</label>
-
-        <input
-            type="number"
-            name="price"
-            min="0"
-            max="100000000"
-            step="0.01"
-            required
-            value="<?= h($editing['price'] ?? '') ?>"
-        >
-
-        <label>Product Description</label>
-
-        <textarea
-            name="description"
-            rows="3"
-        ><?= h($editing['description'] ?? '') ?></textarea>
-
-        <!-- EXISTING PHOTOS -->
-
-        <?php if ($editing && !empty($editing['photos'])): ?>
-
-            <h3>Current Photos</h3>
-
-            <div class="gallery">
-
-                <?php foreach ($editing['photos'] as $photo): ?>
-
-                    <label style="min-width:90px">
-
-                        <img
-                            src="<?= h($photo) ?>"
-                            alt="Product photo"
-                        >
-
-                        <br>
-
-                        <input
-                            type="checkbox"
-                            name="remove_photos[]"
-                            value="<?= h($photo) ?>"
-                        >
-
-                        Remove
-
-                    </label>
-
-                <?php endforeach; ?>
+                <button
+                    class="delete"
+                    onclick="deleteMovie(<?=json_encode((string)$movie['id'])?>)"
+                >
+                    DELETE
+                </button>
 
             </div>
 
-        <?php endif; ?>
+        <?php endforeach; ?>
 
-        <!-- MULTIPLE PHOTO UPLOAD -->
-
-        <label>Upload Product Photos (JPG, PNG, WebP)</label>
-
-        <input
-            type="file"
-            name="photos[]"
-            accept=".jpg,.jpeg,.png,.webp"
-            multiple
-        >
-
-        <p style="color:#aaa">
-            Maximum 10 photos per product.
-            Each photo must be under 5 MB.
-        </p>
-
-        <button class="btn" type="submit">
-
-            <?= $editing ? 'Update Product' : 'Add Product' ?>
-
-        </button>
-
-        <?php if ($editing): ?>
-
-            <a
-                class="btn secondary"
-                href="admin.php?section=products"
-            >
-                Cancel Edit
-            </a>
-
-        <?php endif; ?>
-
-    </form>
+    </section>
 
 </div>
-
-<!-- ALL PRODUCTS -->
-
-<h2>All Products</h2>
-
-<div class="grid">
-
-    <?php foreach ($products as $p): ?>
-
-        <article class="card">
-
-            <?php if (!empty($p['photos'][0])): ?>
-
-                <img
-                    src="<?= h($p['photos'][0]) ?>"
-                    alt="<?= h($p['name'] ?? '') ?>"
-                >
-
-            <?php else: ?>
-
-                <div style="height:140px;display:grid;place-items:center;color:#888">
-                    No Image
-                </div>
-
-            <?php endif; ?>
-
-            <h3><?= h($p['name'] ?? '') ?></h3>
-
-            <p class="price">
-                ₹<?= number_format((float)($p['price'] ?? 0), 2) ?>
-            </p>
-
-            <a
-                class="btn"
-                href="admin.php?section=products&edit=<?= urlencode($p['id']) ?>"
-            >
-                Edit
-            </a>
-
-            <!-- DELETE PRODUCT -->
-
-            <form
-                method="post"
-                style="margin-top:10px"
-                onsubmit="return confirm('Are you sure you want to delete this product?')"
-            >
-
-                <input
-                    type="hidden"
-                    name="csrf"
-                    value="<?= h($_SESSION['admin_csrf']) ?>"
-                >
-
-                <input
-                    type="hidden"
-                    name="action"
-                    value="delete_product"
-                >
-
-                <input
-                    type="hidden"
-                    name="id"
-                    value="<?= h($p['id']) ?>"
-                >
-
-                <button class="btn danger" type="submit">
-                    Delete
-                </button>
-
-            </form>
-
-        </article>
-
-    <?php endforeach; ?>
-
-</div>
-
-<?php if (!$products): ?>
-
-    <div class="box">
-        No products added yet.
-    </div>
-
-<?php endif; ?>
-
-</section>
-
-<?php endif; ?>
-
-</main>
-
-<!-- =====================================
-     JAVASCRIPT
-===================================== -->
 
 <script>
+const CSRF = <?=json_encode($csrf)?>;
 
-function toggleSection(sectionId, arrowId) {
+const CHUNK_SIZE = 5 * 1024 * 1024;
 
-    const section = document.getElementById(sectionId);
-    const arrow = document.getElementById(arrowId);
+async function postData(data) {
 
-    section.classList.toggle('open');
+    const response = await fetch('admin.php', {
+        method:'POST',
+        body:data
+    });
 
-    arrow.textContent = section.classList.contains('open')
-        ? '−'
-        : '+';
-}
+    const result = await response.json();
 
-/* INITIAL ARROW ICONS */
-
-document.querySelectorAll('.section-content').forEach(section => {
-
-    const arrowId = section.id === 'ordersSection'
-        ? 'ordersArrow'
-        : 'productsArrow';
-
-    const arrow = document.getElementById(arrowId);
-
-    if (arrow) {
-
-        arrow.textContent = section.classList.contains('open')
-            ? '−'
-            : '+';
+    if (!response.ok || !result.ok) {
+        throw new Error(result.error || 'Request failed');
     }
 
-});
+    return result;
+}
 
+function setStatus(message,percent) {
+
+    document.getElementById('status').textContent = message;
+
+    document.getElementById('bar').style.width =
+        percent + '%';
+}
+
+async function uploadMovie() {
+
+    const title =
+        document.getElementById('title').value.trim();
+
+    const quality =
+        document.getElementById('quality').value.trim();
+
+    const file =
+        document.getElementById('file').files[0];
+
+    const button =
+        document.getElementById('uploadBtn');
+
+    if (!title || !quality || !file) {
+        alert('Enter movie title, quality and select a file.');
+        return;
+    }
+
+    if (file.size > 5 * 1024 * 1024 * 1024) {
+        alert('Maximum file size is 5 GB.');
+        return;
+    }
+
+    if (!/\.(mp4|webm|ogv|mov|m4v)$/i.test(file.name)) {
+        alert('Unsupported video format.');
+        return;
+    }
+
+    if (!/^[a-zA-Z0-9 _.-]{1,20}$/.test(quality)) {
+        alert('Use a quality label such as 480p, 720p or 1080p.');
+        return;
+    }
+
+    button.disabled = true;
+
+    const uploadId =
+        'up_' + crypto.randomUUID().replaceAll('-','');
+
+    const totalChunks =
+        Math.ceil(file.size / CHUNK_SIZE);
+
+    try {
+
+        /* UPLOAD FILE IN SMALL CHUNKS */
+
+        for (let i = 0; i < totalChunks; i++) {
+
+            const start = i * CHUNK_SIZE;
+
+            const end = Math.min(
+                file.size,
+                start + CHUNK_SIZE
+            );
+
+            const chunk = file.slice(start,end);
+
+            const form = new FormData();
+
+            form.append('action','chunk');
+            form.append('csrf',CSRF);
+            form.append('upload_id',uploadId);
+            form.append('chunk_index',i);
+            form.append('total_chunks',totalChunks);
+
+            form.append(
+                'chunk',
+                chunk,
+                file.name
+            );
+
+            await postData(form);
+
+            const progress = Math.round(
+                ((i + 1) / totalChunks) * 95
+            );
+
+            setStatus(
+                'Uploading ' + file.name + ' — ' + progress + '%',
+                progress
+            );
+        }
+
+        /* FINISH UPLOAD */
+
+        const form = new FormData();
+
+        form.append('action','finish');
+        form.append('csrf',CSRF);
+        form.append('upload_id',uploadId);
+        form.append('title',title);
+        form.append('quality',quality);
+        form.append('total_chunks',totalChunks);
+        form.append('file_size',file.size);
+        form.append('file_name',file.name);
+
+        await postData(form);
+
+        setStatus('Upload completed successfully!',100);
+
+        alert('Movie uploaded successfully!');
+
+        location.reload();
+
+    } catch (error) {
+
+        setStatus('Upload failed: ' + error.message,0);
+
+        alert(error.message);
+
+    } finally {
+
+        button.disabled = false;
+
+    }
+}
+
+/* DELETE MOVIE */
+
+async function deleteMovie(id) {
+
+    if (!confirm('Are you sure you want to delete this movie and its video files?')) {
+        return;
+    }
+
+    const form = new FormData();
+
+    form.append('action','delete');
+    form.append('csrf',CSRF);
+    form.append('movie_id',id);
+
+    try {
+
+        await postData(form);
+
+        alert('Movie deleted successfully.');
+
+        location.reload();
+
+    } catch(error) {
+
+        alert(error.message);
+
+    }
+}
 </script>
 
 </body>
